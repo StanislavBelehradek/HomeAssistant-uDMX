@@ -1,10 +1,11 @@
 import json
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from app import main
-from app.mqtt_light import STARTUP_CHANNEL_VALUE, create_light
+from app.mqtt_light import FALLBACK_CHANNEL_VALUE, create_light
 
 
 class FakeController:
@@ -54,7 +55,7 @@ class FakeClient:
 
 
 class RestoreTests(unittest.TestCase):
-    def run_main(self, scenario, lights=None, on_connect_attempt=None, extra_options=None):
+    def run_main(self, scenario, lights=None, on_connect_attempt=None, extra_options=None, fallback_delay=None):
         controller = FakeController()
         client = FakeClient(scenario, lambda: on_connect_attempt(controller) if on_connect_attempt else None)
         options = {
@@ -66,73 +67,126 @@ class RestoreTests(unittest.TestCase):
         }
         if extra_options:
             options.update(extra_options)
+        delay = main.FALLBACK_DELAY_SECONDS if fallback_delay is None else fallback_delay
         with patch.object(main, "_load_options", return_value=options), \
              patch.object(main, "UsbDmxController", return_value=controller), \
              patch.object(main.mqtt, "Client", return_value=client), \
-             patch.object(main.signal, "signal"):
+             patch.object(main.signal, "signal"), \
+             patch.object(main, "FALLBACK_DELAY_SECONDS", delay):
             main.main()
         return client, controller
 
-    def test_all_modes_start_at_default_before_connect(self):
+    def test_default_fallback_delay_is_5_seconds(self):
+        self.assertEqual(main.FALLBACK_DELAY_SECONDS, 5.0)
+
+    def test_no_writes_before_connect_or_fallback_delay(self):
         lights = [
             {"name": mode, "mode": mode, "start_channel": channel}
             for mode, channel in [("single", 1), ("cct", 2), ("rgb", 4), ("rgbcct", 7)]
         ]
-        val = STARTUP_CHANNEL_VALUE
-        expected = [(1, [val]), (2, [val, val]), (4, [val] * 3), (7, [val] * 5)]
 
         def verify_before_connect(controller):
-            self.assertEqual(controller.writes, expected)
+            self.assertEqual(controller.writes, [])
 
         _, controller = self.run_main(lambda client: None, lights, verify_before_connect)
+        self.assertEqual(controller.writes, [])
+
+    def test_all_modes_apply_default_fallback_after_delay(self):
+        lights = [
+            {"name": mode, "mode": mode, "start_channel": channel}
+            for mode, channel in [("single", 1), ("cct", 2), ("rgb", 4), ("rgbcct", 7)]
+        ]
+        val = FALLBACK_CHANNEL_VALUE
+        expected = [(1, [val]), (2, [val, val]), (4, [val] * 3), (7, [val] * 5)]
+
+        def scenario(client):
+            client.on_connect(client, None, None, 0)
+            time.sleep(0.1)
+
+        _, controller = self.run_main(scenario, lights, fallback_delay=0.03)
         self.assertEqual(controller.writes, expected)
 
-    def test_custom_startup_channel_value_from_config(self):
+    def test_custom_fallback_channel_value_from_config(self):
         lights = [
             {"name": mode, "mode": mode, "start_channel": channel}
             for mode, channel in [("single", 1), ("cct", 2), ("rgb", 4), ("rgbcct", 7)]
         ]
         expected = [(1, [75]), (2, [75, 75]), (4, [75] * 3), (7, [75] * 5)]
+
+        def scenario(client):
+            client.on_connect(client, None, None, 0)
+            time.sleep(0.1)
+
         _, controller = self.run_main(
-            lambda client: None, lights, extra_options={"startup_channel_value": 75}
+            scenario,
+            lights,
+            extra_options={"fallback_channel_value": 75},
+            fallback_delay=0.03,
         )
         self.assertEqual(controller.writes, expected)
 
-    def test_zero_startup_channel_value_starts_lights_off(self):
+    def test_partial_restore_only_falls_back_unrestored_lights(self):
+        lights = [
+            {"name": "Restored", "mode": "single", "start_channel": 1},
+            {"name": "Missing", "mode": "single", "start_channel": 2},
+        ]
+
+        def scenario(client):
+            client.on_connect(client, None, None, 0)
+            client.message("usb_dmx/restored_1/state", {"state": "ON", "brightness": 180}, retain=True)
+            time.sleep(0.1)
+
+        client, controller = self.run_main(scenario, lights, fallback_delay=0.03)
+        self.assertEqual(controller.writes, [(1, [180]), (2, [FALLBACK_CHANNEL_VALUE])])
+        self.assertIn("usb_dmx/missing_2/state", client.unsubscriptions)
+        # Reconnect publishes the fallback state for Missing without overriding Restored.
+        client.on_connect(client, None, None, 0)
+        states = [
+            (t, json.loads(p))
+            for t, p, _ in client.publications
+            if t in ("usb_dmx/restored_1/state", "usb_dmx/missing_2/state")
+        ]
+        self.assertEqual(
+            states[-1],
+            ("usb_dmx/missing_2/state", {"state": "ON", "brightness": FALLBACK_CHANNEL_VALUE, "color_mode": "brightness"}),
+        )
+
+    def test_zero_fallback_channel_value_starts_lights_off(self):
         for mode, count in [("single", 1), ("cct", 2), ("rgb", 3), ("rgbcct", 5)]:
             with self.subTest(mode=mode):
                 controller = FakeController()
-                light = create_light(mode, controller, "Test", 1, startup_channel_value=0)
-                light.initialize()
+                light = create_light(mode, controller, "Test", 1, fallback_channel_value=0)
+                light.apply_fallback()
                 self.assertEqual(light.initial_state_payload()["state"], "OFF")
                 self.assertEqual(controller.writes, [(1, [0] * count)])
 
-    def test_high_startup_channel_value_clamps_cct_brightness(self):
+    def test_high_fallback_channel_value_clamps_cct_brightness(self):
         controller = FakeController()
-        light = create_light("cct", controller, "CCT", 1, startup_channel_value=200)
-        light.initialize()
+        light = create_light("cct", controller, "CCT", 1, fallback_channel_value=200)
+        light.apply_fallback()
         state = light.initial_state_payload()
         self.assertEqual(state["state"], "ON")
         self.assertEqual(state["brightness"], 255)
 
-    def test_startup_state_matches_output_for_all_modes(self):
-        val = STARTUP_CHANNEL_VALUE
+    def test_fallback_state_matches_output_for_all_modes(self):
+        val = FALLBACK_CHANNEL_VALUE
         for mode, count in [("single", 1), ("cct", 2), ("rgb", 3), ("rgbcct", 5)]:
             with self.subTest(mode=mode):
                 controller = FakeController()
                 light = create_light(mode, controller, "Test", 1)
-                light.initialize()
+                light.apply_fallback()
                 self.assertEqual(light.initial_state_payload()["state"], "ON")
                 light.handle_command(light.initial_state_payload())
                 self.assertEqual(controller.writes, [(1, [val] * count)] * 2)
 
-    def test_retained_off_overrides_startup(self):
+    def test_retained_off_restores_without_fallback(self):
         def scenario(client):
             client.on_connect(client, None, None, 0)
             client.message("usb_dmx/lamp_1/state", {"state": "OFF"}, retain=True)
+            time.sleep(0.08)
 
-        client, controller = self.run_main(scenario)
-        self.assertEqual(controller.writes, [(1, [STARTUP_CHANNEL_VALUE] * 3), (1, [0, 0, 0])])
+        client, controller = self.run_main(scenario, fallback_delay=0.03)
+        self.assertEqual(controller.writes, [(1, [0, 0, 0])])
         states = [json.loads(p) for t, p, _ in client.publications if t == "usb_dmx/lamp_1/state"]
         self.assertEqual(states[-1]["state"], "OFF")
 
@@ -147,24 +201,25 @@ class RestoreTests(unittest.TestCase):
 
         client, controller = self.run_main(scenario)
         states = [json.loads(p) for t, p, _ in client.publications if t == "usb_dmx/lamp_1/state"]
-        self.assertEqual(controller.writes, [(1, [STARTUP_CHANNEL_VALUE] * 3), (1, [128, 0, 0])])
+        self.assertEqual(controller.writes, [(1, [128, 0, 0])])
         self.assertEqual(len(states), 2)
         self.assertEqual(states[-1]["state"], "ON")
         self.assertEqual(states[-1]["brightness"], 128)
         self.assertEqual(states[-1]["color"], {"r": 255, "g": 0, "b": 0})
 
-    def test_command_before_restore_wins_over_late_retained_message(self):
+    def test_command_before_restore_wins_over_late_retained_message_and_cancels_fallback(self):
         def scenario(client):
             client.on_connect(client, None, None, 0)
             client.message("usb_dmx/lamp_1/set", {"state": "ON", "brightness": 42})
             client.message("usb_dmx/lamp_1/state", {"state": "OFF"}, retain=True)
+            time.sleep(0.08)
             client.on_connect(client, None, None, 0)
 
-        client, controller = self.run_main(scenario)
+        client, controller = self.run_main(scenario, fallback_delay=0.03)
         states = [json.loads(p) for t, p, _ in client.publications if t == "usb_dmx/lamp_1/state"]
         self.assertEqual([state["state"] for state in states], ["ON", "ON"])
         self.assertEqual(states[-1]["brightness"], 42)
-        self.assertEqual(controller.writes, [(1, [STARTUP_CHANNEL_VALUE] * 3), (1, [42, 42, 42])])
+        self.assertEqual(controller.writes, [(1, [42, 42, 42])])
 
     def test_invalid_retained_state_is_not_published_or_applied(self):
         def scenario(client):
@@ -174,7 +229,7 @@ class RestoreTests(unittest.TestCase):
         client, controller = self.run_main(scenario)
         self.assertNotIn("usb_dmx/lamp_1/state", [t for t, _, _ in client.publications])
         self.assertNotIn("usb_dmx/lamp_1/state", client.unsubscriptions)
-        self.assertEqual(controller.writes, [(1, [STARTUP_CHANNEL_VALUE] * 3)])
+        self.assertEqual(controller.writes, [])
 
     def test_all_modes_restore_and_keep_settings_when_off(self):
         cases = [

@@ -18,3 +18,4 @@ LIGHT_MODE_CHANNELS = {
 }
 
 OPTIONS_FILE = "/data/options.json"
+FALLBACK_DELAY_SECONDS = 5.0

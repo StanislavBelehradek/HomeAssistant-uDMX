@@ -17,7 +17,7 @@ from .dmx_controller import UsbDmxController
 
 MIN_MIREDS = 153  # ~6500K (cold white)
 MAX_MIREDS = 370  # ~2700K (warm white)
-STARTUP_CHANNEL_VALUE = 10
+FALLBACK_CHANNEL_VALUE = 10
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 
@@ -47,12 +47,12 @@ class DmxLight:
         controller: UsbDmxController,
         name: str,
         start_channel: int,
-        startup_channel_value: int = STARTUP_CHANNEL_VALUE,
+        fallback_channel_value: int = FALLBACK_CHANNEL_VALUE,
     ) -> None:
         self._controller = controller
         self.name = name
         self.start_channel = start_channel
-        self.startup_channel_value = max(0, min(255, startup_channel_value))
+        self.fallback_channel_value = max(0, min(255, fallback_channel_value))
         self.object_id = f"{_slugify(name)}_{start_channel}"
         self.unique_id = f"usb_dmx_{self.object_id}"
         self.command_topic = f"usb_dmx/{self.object_id}/set"
@@ -100,11 +100,11 @@ class DmxLight:
         """Apply an incoming MQTT command, write DMX channels, return new state."""
         raise NotImplementedError
 
-    def initialize(self) -> None:
-        if self.startup_channel_value == 0:
+    def apply_fallback(self) -> None:
+        if self.fallback_channel_value == 0:
             self.turn_off()
             return
-        self.handle_command({"state": "ON", "brightness": self.startup_channel_value})
+        self.handle_command({"state": "ON", "brightness": self.fallback_channel_value})
 
     def off_values(self) -> list[int]:
         return [0] * self.channel_count
@@ -152,13 +152,13 @@ class CctLight(DmxLight):
         super().__init__(*args, **kwargs)
         self.color_temp = MIN_MIREDS
 
-    def initialize(self) -> None:
-        if self.startup_channel_value == 0:
+    def apply_fallback(self) -> None:
+        if self.fallback_channel_value == 0:
             self.turn_off()
             return
         self.handle_command({
             "state": "ON",
-            "brightness": min(255, 2 * self.startup_channel_value),
+            "brightness": min(255, 2 * self.fallback_channel_value),
             "color_temp": (MIN_MIREDS + MAX_MIREDS) // 2,
         })
 
@@ -257,13 +257,13 @@ class RgbCctLight(DmxLight):
         super().__init__(*args, **kwargs)
         self.rgbww = (255, 255, 255, 0, 0)
 
-    def initialize(self) -> None:
-        if self.startup_channel_value == 0:
+    def apply_fallback(self) -> None:
+        if self.fallback_channel_value == 0:
             self.turn_off()
             return
         self.handle_command({
             "state": "ON",
-            "brightness": self.startup_channel_value,
+            "brightness": self.fallback_channel_value,
             "color": {"r": 255, "g": 255, "b": 255, "c": 255, "w": 255},
         })
 
@@ -320,9 +320,9 @@ def create_light(
     controller: UsbDmxController,
     name: str,
     start_channel: int,
-    startup_channel_value: int = STARTUP_CHANNEL_VALUE,
+    fallback_channel_value: int = FALLBACK_CHANNEL_VALUE,
 ) -> DmxLight:
-    return LIGHT_CLASSES[mode](controller, name, start_channel, startup_channel_value)
+    return LIGHT_CLASSES[mode](controller, name, start_channel, fallback_channel_value)
 
 
 def dumps(payload: dict[str, Any]) -> str:

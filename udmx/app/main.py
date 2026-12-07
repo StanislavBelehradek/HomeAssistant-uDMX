@@ -11,13 +11,14 @@ import logging
 import os
 import signal
 import sys
+import threading
 from types import FrameType
 
 import paho.mqtt.client as mqtt
 
-from .const import OPTIONS_FILE
+from .const import FALLBACK_DELAY_SECONDS, OPTIONS_FILE
 from .dmx_controller import UsbDmxController, UsbDmxError
-from .mqtt_light import STARTUP_CHANNEL_VALUE, DmxLight, create_light, dumps
+from .mqtt_light import FALLBACK_CHANNEL_VALUE, DmxLight, create_light, dumps
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 _LOGGER = logging.getLogger("usb_dmx")
@@ -43,7 +44,7 @@ def _mqtt_settings(options: dict) -> tuple[str, int, str | None, str | None]:
 
 
 def _build_lights(options: dict, controller: UsbDmxController) -> list[DmxLight]:
-    startup_channel_value = options.get("startup_channel_value", STARTUP_CHANNEL_VALUE)
+    fallback_channel_value = options.get("fallback_channel_value", FALLBACK_CHANNEL_VALUE)
     lights: list[DmxLight] = []
     for light_config in options.get("lights", []):
         light = create_light(
@@ -51,7 +52,7 @@ def _build_lights(options: dict, controller: UsbDmxController) -> list[DmxLight]
             controller,
             light_config["name"],
             light_config["start_channel"],
-            startup_channel_value=startup_channel_value,
+            fallback_channel_value=fallback_channel_value,
         )
         lights.append(light)
     return lights
@@ -93,9 +94,8 @@ def main() -> None:
     lights_by_state_topic = {light.state_topic: light for light in lights}
     pending_restore = set(lights_by_state_topic)
     discovery_prefix = options.get("discovery_prefix", "homeassistant")
-
-    for light in lights:
-        light.initialize()
+    state_lock = threading.Lock()
+    connected = False
 
     try:
         mqtt_host, mqtt_port, mqtt_username, mqtt_password = _mqtt_settings(options)
@@ -108,50 +108,76 @@ def main() -> None:
         client.username_pw_set(mqtt_username, mqtt_password)
     client.will_set(AVAILABILITY_TOPIC, payload="offline", retain=True)
 
+    def apply_fallback() -> None:
+        with state_lock:
+            for light in lights:
+                if light.state_topic not in pending_restore:
+                    continue
+                _LOGGER.info(
+                    "No retained state received for %s after %ss, applying fallback value",
+                    light.name,
+                    FALLBACK_DELAY_SECONDS,
+                )
+                light.apply_fallback()
+                pending_restore.remove(light.state_topic)
+                if connected:
+                    client.unsubscribe(light.state_topic)
+
+    fallback_timer = threading.Timer(FALLBACK_DELAY_SECONDS, apply_fallback)
+    fallback_timer.daemon = True
+
     def on_connect(client: mqtt.Client, _userdata, _flags, _rc) -> None:
+        nonlocal connected
         if _rc != 0:
             _LOGGER.error("MQTT connection failed with code %s", _rc)
             return
-        _LOGGER.info("Connected to MQTT broker, publishing %d light(s)", len(lights))
-        client.publish(AVAILABILITY_TOPIC, "online", retain=True)
-        for light in lights:
-            topic, payload = light.discovery_payload(discovery_prefix, AVAILABILITY_TOPIC)
-            client.publish(topic, dumps(payload), retain=True)
-            if light.state_topic in pending_restore:
-                client.subscribe(light.state_topic)
-            else:
-                client.publish(light.state_topic, dumps(light.initial_state_payload()), retain=True)
-            client.subscribe(light.command_topic)
+        with state_lock:
+            connected = True
+            _LOGGER.info("Connected to MQTT broker, publishing %d light(s)", len(lights))
+            client.publish(AVAILABILITY_TOPIC, "online", retain=True)
+            for light in lights:
+                topic, payload = light.discovery_payload(discovery_prefix, AVAILABILITY_TOPIC)
+                client.publish(topic, dumps(payload), retain=True)
+                if light.state_topic in pending_restore:
+                    client.subscribe(light.state_topic)
+                else:
+                    client.publish(light.state_topic, dumps(light.initial_state_payload()), retain=True)
+                client.subscribe(light.command_topic)
 
     def on_message(client: mqtt.Client, _userdata, message: mqtt.MQTTMessage) -> None:
-        restoring = message.topic in pending_restore and message.retain
-        light = (lights_by_state_topic.get(message.topic) if restoring
-                 else lights_by_command_topic.get(message.topic))
-        if light is None:
-            return
         try:
             payload = json.loads(message.payload.decode("utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError):
             _LOGGER.warning("Invalid JSON payload on %s", message.topic)
             return
-        if restoring and not _valid_retained_state(payload):
-            _LOGGER.warning("Invalid retained light state on %s", message.topic)
-            return
-        if not isinstance(payload, dict):
-            _LOGGER.warning("Invalid command payload on %s", message.topic)
-            return
 
-        new_state = light.handle_command(payload)
-        if light.state_topic in pending_restore:
-            pending_restore.remove(light.state_topic)
-            client.unsubscribe(light.state_topic)
-        client.publish(light.state_topic, dumps(new_state), retain=True)
+        with state_lock:
+            restoring = message.topic in pending_restore and message.retain
+            light = (lights_by_state_topic.get(message.topic) if restoring
+                     else lights_by_command_topic.get(message.topic))
+            if light is None:
+                return
+            if restoring and not _valid_retained_state(payload):
+                _LOGGER.warning("Invalid retained light state on %s", message.topic)
+                return
+            if not isinstance(payload, dict):
+                _LOGGER.warning("Invalid command payload on %s", message.topic)
+                return
+
+            new_state = light.handle_command(payload)
+            if light.state_topic in pending_restore:
+                pending_restore.remove(light.state_topic)
+                client.unsubscribe(light.state_topic)
+                if not pending_restore:
+                    fallback_timer.cancel()
+            client.publish(light.state_topic, dumps(new_state), retain=True)
 
     client.on_connect = on_connect
     client.on_message = on_message
 
     def handle_shutdown(_signum: int, _frame: FrameType | None) -> None:
         _LOGGER.info("Shutting down")
+        fallback_timer.cancel()
         client.publish(AVAILABILITY_TOPIC, "offline", retain=True)
         client.disconnect()
         controller.close()
@@ -160,8 +186,13 @@ def main() -> None:
     signal.signal(signal.SIGTERM, handle_shutdown)
     signal.signal(signal.SIGINT, handle_shutdown)
 
-    client.connect(mqtt_host, mqtt_port)
-    client.loop_forever()
+    if pending_restore:
+        fallback_timer.start()
+    try:
+        client.connect(mqtt_host, mqtt_port)
+        client.loop_forever()
+    finally:
+        fallback_timer.cancel()
 
 
 if __name__ == "__main__":
