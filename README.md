@@ -35,6 +35,13 @@ required - just the built-in MQTT integration).
 4. Start the add-on. The configured lights will appear in Home Assistant once
    MQTT discovery messages are published.
 
+On startup, each configured DMX channel is set to 50 of 255, before
+connecting to MQTT. Lights are then restored to their last retained MQTT
+states, including OFF, brightness, and color. The MQTT broker must retain its
+messages across restarts for restoration to work. A light without a retained
+state remains at the startup values; its Home Assistant state remains unknown
+until the first command. MQTT reconnects do not reset lights.
+
 ## Configuration
 
 | Option | Description |

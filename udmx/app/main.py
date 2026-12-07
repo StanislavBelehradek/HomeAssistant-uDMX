@@ -55,6 +55,22 @@ def _build_lights(options: dict, controller: UsbDmxController) -> list[DmxLight]
     return lights
 
 
+def _valid_retained_state(payload: object) -> bool:
+    if not isinstance(payload, dict) or payload.get("state") not in ("ON", "OFF"):
+        return False
+    for key in ("brightness", "color_temp"):
+        if key in payload and (type(payload[key]) is not int or
+                               not 0 <= payload[key] <= (255 if key == "brightness" else 1000)):
+            return False
+    if "color" in payload:
+        color = payload["color"]
+        if not isinstance(color, dict):
+            return False
+        if any(type(value) is not int or not 0 <= value <= 255 for value in color.values()):
+            return False
+    return True
+
+
 def main() -> None:
     options = _load_options()
 
@@ -72,7 +88,12 @@ def main() -> None:
 
     lights = _build_lights(options, controller)
     lights_by_command_topic = {light.command_topic: light for light in lights}
+    lights_by_state_topic = {light.state_topic: light for light in lights}
+    pending_restore = set(lights_by_state_topic)
     discovery_prefix = options.get("discovery_prefix", "homeassistant")
+
+    for light in lights:
+        light.initialize()
 
     try:
         mqtt_host, mqtt_port, mqtt_username, mqtt_password = _mqtt_settings(options)
@@ -86,25 +107,42 @@ def main() -> None:
     client.will_set(AVAILABILITY_TOPIC, payload="offline", retain=True)
 
     def on_connect(client: mqtt.Client, _userdata, _flags, _rc) -> None:
+        if _rc != 0:
+            _LOGGER.error("MQTT connection failed with code %s", _rc)
+            return
         _LOGGER.info("Connected to MQTT broker, publishing %d light(s)", len(lights))
         client.publish(AVAILABILITY_TOPIC, "online", retain=True)
         for light in lights:
             topic, payload = light.discovery_payload(discovery_prefix, AVAILABILITY_TOPIC)
             client.publish(topic, dumps(payload), retain=True)
-            client.publish(light.state_topic, dumps(light.initial_state_payload()), retain=True)
+            if light.state_topic in pending_restore:
+                client.subscribe(light.state_topic)
+            else:
+                client.publish(light.state_topic, dumps(light.initial_state_payload()), retain=True)
             client.subscribe(light.command_topic)
 
     def on_message(client: mqtt.Client, _userdata, message: mqtt.MQTTMessage) -> None:
-        light = lights_by_command_topic.get(message.topic)
+        restoring = message.topic in pending_restore and message.retain
+        light = (lights_by_state_topic.get(message.topic) if restoring
+                 else lights_by_command_topic.get(message.topic))
         if light is None:
             return
         try:
             payload = json.loads(message.payload.decode("utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError):
+            _LOGGER.warning("Invalid JSON payload on %s", message.topic)
+            return
+        if restoring and not _valid_retained_state(payload):
+            _LOGGER.warning("Invalid retained light state on %s", message.topic)
+            return
+        if not isinstance(payload, dict):
             _LOGGER.warning("Invalid command payload on %s", message.topic)
             return
 
         new_state = light.handle_command(payload)
+        if light.state_topic in pending_restore:
+            pending_restore.remove(light.state_topic)
+            client.unsubscribe(light.state_topic)
         client.publish(light.state_topic, dumps(new_state), retain=True)
 
     client.on_connect = on_connect

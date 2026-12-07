@@ -16,6 +16,7 @@ from .dmx_controller import UsbDmxController
 
 MIN_MIREDS = 153  # ~6500K (cold white)
 MAX_MIREDS = 370  # ~2700K (warm white)
+STARTUP_CHANNEL_VALUE = 50
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 
@@ -80,13 +81,16 @@ class DmxLight:
         """Apply an incoming MQTT command, write DMX channels, return new state."""
         raise NotImplementedError
 
+    def initialize(self) -> None:
+        self.handle_command({"state": "ON", "brightness": STARTUP_CHANNEL_VALUE})
+
     def off_values(self) -> list[int]:
         return [0] * self.channel_count
 
     def turn_off(self) -> dict[str, Any]:
         self.is_on = False
         self._controller.set_channels(self.start_channel, self.off_values())
-        return {"state": "OFF"}
+        return self.initial_state_payload()
 
 
 class SingleChannelLight(DmxLight):
@@ -98,14 +102,14 @@ class SingleChannelLight(DmxLight):
         return {"supported_color_modes": ["brightness"]}
 
     def initial_state_payload(self) -> dict[str, Any]:
-        return {"state": "OFF", "brightness": self.brightness, "color_mode": "brightness"}
+        return {"state": "ON" if self.is_on else "OFF", "brightness": self.brightness, "color_mode": "brightness"}
 
     def handle_command(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self.brightness = payload.get("brightness", self.brightness)
         if payload.get("state") == "OFF":
             return self.turn_off()
 
         self.is_on = True
-        self.brightness = payload.get("brightness", self.brightness)
         self._controller.set_channel(self.start_channel, self.brightness)
         return {"state": "ON", "brightness": self.brightness, "color_mode": "brightness"}
 
@@ -119,6 +123,13 @@ class CctLight(DmxLight):
         super().__init__(*args)
         self.color_temp = MIN_MIREDS
 
+    def initialize(self) -> None:
+        self.handle_command({
+            "state": "ON",
+            "brightness": 2 * STARTUP_CHANNEL_VALUE,
+            "color_temp": (MIN_MIREDS + MAX_MIREDS) // 2,
+        })
+
     def _extra_discovery_fields(self) -> dict[str, Any]:
         return {
             "supported_color_modes": ["color_temp"],
@@ -128,19 +139,19 @@ class CctLight(DmxLight):
 
     def initial_state_payload(self) -> dict[str, Any]:
         return {
-            "state": "OFF",
+            "state": "ON" if self.is_on else "OFF",
             "brightness": self.brightness,
             "color_temp": self.color_temp,
             "color_mode": "color_temp",
         }
 
     def handle_command(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self.brightness = payload.get("brightness", self.brightness)
+        self.color_temp = payload.get("color_temp", self.color_temp)
         if payload.get("state") == "OFF":
             return self.turn_off()
 
         self.is_on = True
-        self.brightness = payload.get("brightness", self.brightness)
-        self.color_temp = payload.get("color_temp", self.color_temp)
 
         span = MAX_MIREDS - MIN_MIREDS
         warm_ratio = (self.color_temp - MIN_MIREDS) / span
@@ -172,17 +183,13 @@ class RgbLight(DmxLight):
     def initial_state_payload(self) -> dict[str, Any]:
         r, g, b = self.rgb
         return {
-            "state": "OFF",
+            "state": "ON" if self.is_on else "OFF",
             "brightness": self.brightness,
             "color_mode": "rgb",
             "color": {"r": r, "g": g, "b": b},
         }
 
     def handle_command(self, payload: dict[str, Any]) -> dict[str, Any]:
-        if payload.get("state") == "OFF":
-            return self.turn_off()
-
-        self.is_on = True
         self.brightness = payload.get("brightness", self.brightness)
         color = payload.get("color", {})
         self.rgb = (
@@ -190,7 +197,10 @@ class RgbLight(DmxLight):
             color.get("g", self.rgb[1]),
             color.get("b", self.rgb[2]),
         )
+        if payload.get("state") == "OFF":
+            return self.turn_off()
 
+        self.is_on = True
         scale = self.brightness / 255
         values = [round(c * scale) for c in self.rgb]
         self._controller.set_channels(self.start_channel, values)
@@ -213,23 +223,26 @@ class RgbCctLight(DmxLight):
         super().__init__(*args)
         self.rgbww = (255, 255, 255, 0, 0)
 
+    def initialize(self) -> None:
+        self.handle_command({
+            "state": "ON",
+            "brightness": STARTUP_CHANNEL_VALUE,
+            "color": {"r": 255, "g": 255, "b": 255, "c": 255, "w": 255},
+        })
+
     def _extra_discovery_fields(self) -> dict[str, Any]:
         return {"supported_color_modes": ["rgbww"]}
 
     def initial_state_payload(self) -> dict[str, Any]:
         r, g, b, c, w = self.rgbww
         return {
-            "state": "OFF",
+            "state": "ON" if self.is_on else "OFF",
             "brightness": self.brightness,
             "color_mode": "rgbww",
             "color": {"r": r, "g": g, "b": b, "c": c, "w": w},
         }
 
     def handle_command(self, payload: dict[str, Any]) -> dict[str, Any]:
-        if payload.get("state") == "OFF":
-            return self.turn_off()
-
-        self.is_on = True
         self.brightness = payload.get("brightness", self.brightness)
         color = payload.get("color", {})
         self.rgbww = (
@@ -239,7 +252,10 @@ class RgbCctLight(DmxLight):
             color.get("c", self.rgbww[3]),
             color.get("w", self.rgbww[4]),
         )
+        if payload.get("state") == "OFF":
+            return self.turn_off()
 
+        self.is_on = True
         scale = self.brightness / 255
         values = [round(c * scale) for c in self.rgbww]
         self._controller.set_channels(self.start_channel, values)
