@@ -15,7 +15,9 @@ refresh and instead push only the changed channels immediately.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import logging
+import math
 import threading
 import time
 
@@ -26,9 +28,50 @@ from .const import CMD_SET_CHANNEL_RANGE, DMX_UNIVERSE_SIZE
 
 _LOGGER = logging.getLogger(__name__)
 
+DEFAULT_TRANSITION_HZ = 30
+DEFAULT_TRANSITION_INTERVAL = 1.0 / DEFAULT_TRANSITION_HZ
+
 _CTRL_OUT = usb.util.build_request_type(
     usb.util.CTRL_OUT, usb.util.CTRL_TYPE_VENDOR, usb.util.CTRL_RECIPIENT_DEVICE
 )
+
+
+@dataclass(frozen=True)
+class _ChannelTransition:
+    """Linear fade between two DMX channel values over a duration."""
+
+    start_value: int
+    target_value: int
+    start_time: float
+    duration: float
+
+    def value_at(self, now: float) -> int:
+        elapsed = now - self.start_time
+        if elapsed >= self.duration:
+            return self.target_value
+        if elapsed <= 0.0:
+            return self.start_value
+        progress = elapsed / self.duration
+        return round(self.start_value + (self.target_value - self.start_value) * progress)
+
+
+def _group_contiguous_changes(changed: list[tuple[int, int]]) -> list[tuple[int, bytes]]:
+    """Group (0-based channel, value) pairs into contiguous (start, data) chunks."""
+    if not changed:
+        return []
+    ordered = sorted(changed, key=lambda item: item[0])
+    segments: list[tuple[int, bytes]] = []
+    seg_start = ordered[0][0]
+    seg_bytes = bytearray([ordered[0][1]])
+    for ch, val in ordered[1:]:
+        if ch == seg_start + len(seg_bytes):
+            seg_bytes.append(val)
+        else:
+            segments.append((seg_start, bytes(seg_bytes)))
+            seg_start = ch
+            seg_bytes = bytearray([val])
+    segments.append((seg_start, bytes(seg_bytes)))
+    return segments
 
 
 class UsbDmxError(Exception):
@@ -60,8 +103,12 @@ class UsbDmxController:
         self._next_reconnect_attempt = 0.0
         self._buffer = bytearray(DMX_UNIVERSE_SIZE)
         self._lock = threading.Lock()
+        self._condition = threading.Condition(self._lock)
+        self._usb_lock = threading.Lock()
+        self._transitions: dict[int, _ChannelTransition] = {}
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._transition_thread: threading.Thread | None = None
 
     def open(self) -> None:
         """Find and initialize the USB device."""
@@ -80,52 +127,162 @@ class UsbDmxController:
             self._thread.start()
 
     def close(self) -> None:
-        """Stop the refresh thread (if any) and release the USB device."""
-        self._stop_event.set()
+        """Stop background threads (if any) and release the USB device."""
+        with self._condition:
+            self._stop_event.set()
+            self._transitions.clear()
+            self._condition.notify_all()
         if self._thread is not None:
             self._thread.join(timeout=2)
             self._thread = None
-        if self._device is not None:
-            usb.util.dispose_resources(self._device)
-            self._device = None
-        self._connected = False
+        if self._transition_thread is not None:
+            self._transition_thread.join(timeout=2)
+            self._transition_thread = None
+        with self._usb_lock:
+            if self._device is not None:
+                usb.util.dispose_resources(self._device)
+                self._device = None
+            self._connected = False
 
-    def set_channel(self, channel: int, value: int) -> None:
+    def set_channel(self, channel: int, value: int, transition: float = 0.0) -> None:
         """Set a single 1-based DMX channel value (0-255)."""
-        self.set_channels(channel, [value])
+        self.set_channels(channel, [value], transition=transition)
 
-    def set_channels(self, start_channel: int, values: list[int]) -> None:
-        """Set a contiguous range of 1-based DMX channels."""
+    def set_channels(
+        self, start_channel: int, values: list[int], transition: float = 0.0
+    ) -> None:
+        """Set a contiguous range of 1-based DMX channels, optionally fading over transition seconds."""
         clamped = [max(0, min(255, v)) for v in values]
-        with self._lock:
-            self._buffer[start_channel - 1 : start_channel - 1 + len(clamped)] = clamped
-            if self._refresh_interval is None:
-                # No background refresh - push this change immediately.
-                self._send_data(start_channel - 1, bytes(clamped))
+        if not clamped:
+            return
+        duration = (
+            float(transition)
+            if isinstance(transition, (int, float))
+            and not isinstance(transition, bool)
+            and math.isfinite(transition)
+            and transition > 0.0
+            else 0.0
+        )
+
+        immediate_segments: list[tuple[int, bytes]] = []
+        with self._condition:
+            start_idx = start_channel - 1
+            if duration == 0.0:
+                for offset, val in enumerate(clamped):
+                    ch = start_idx + offset
+                    self._transitions.pop(ch, None)
+                    self._buffer[ch] = val
+                if self._refresh_interval is None:
+                    immediate_segments = [(start_idx, bytes(clamped))]
+            else:
+                now = time.monotonic()
+                immediate_changes: list[tuple[int, int]] = []
+                for offset, target in enumerate(clamped):
+                    ch = start_idx + offset
+                    existing = self._transitions.get(ch)
+                    start_val = existing.value_at(now) if existing is not None else self._buffer[ch]
+                    if start_val == target:
+                        self._transitions.pop(ch, None)
+                        if self._buffer[ch] != target:
+                            self._buffer[ch] = target
+                            immediate_changes.append((ch, target))
+                    else:
+                        self._transitions[ch] = _ChannelTransition(start_val, target, now, duration)
+                        if self._buffer[ch] != start_val:
+                            self._buffer[ch] = start_val
+                            immediate_changes.append((ch, start_val))
+                if self._refresh_interval is None:
+                    immediate_segments = _group_contiguous_changes(immediate_changes)
+                    if self._transitions and self._transition_thread is None and not self._stop_event.is_set():
+                        self._transition_thread = threading.Thread(
+                            target=self._transition_loop, name="usb_dmx_transition", daemon=True
+                        )
+                        self._transition_thread.start()
+                if self._transitions:
+                    self._condition.notify_all()
+
+        for seg_start, seg_data in immediate_segments:
+            self._send_data(seg_start, seg_data)
+
+    def _advance_transitions_locked(self, now: float) -> list[tuple[int, int]]:
+        """Advance active transitions to `now`. Caller must hold `self._lock`."""
+        changed: list[tuple[int, int]] = []
+        finished: list[int] = []
+        for ch, tr in self._transitions.items():
+            new_val = tr.value_at(now)
+            if now - tr.start_time >= tr.duration:
+                finished.append(ch)
+            if new_val != self._buffer[ch]:
+                self._buffer[ch] = new_val
+                changed.append((ch, new_val))
+        for ch in finished:
+            del self._transitions[ch]
+        return changed
 
     def _refresh_loop(self) -> None:
+        assert self._refresh_interval is not None
+        next_full_refresh = time.monotonic()
         while not self._stop_event.is_set():
-            start_time = time.monotonic()
-            with self._lock:
-                snapshot = bytes(self._buffer)
-            self._send_data(0, snapshot)
-            elapsed = time.monotonic() - start_time
-            self._stop_event.wait(max(0.0, self._refresh_interval - elapsed))
+            now = time.monotonic()
+            full_refresh = now >= next_full_refresh
+            snapshot = b""
+            changed: list[tuple[int, int]] = []
+            with self._condition:
+                if self._transitions:
+                    changed = self._advance_transitions_locked(now)
+                if full_refresh:
+                    snapshot = bytes(self._buffer)
+                    next_full_refresh = now + self._refresh_interval
+            if full_refresh:
+                self._send_data(0, snapshot)
+            elif changed:
+                for seg_start, seg_data in _group_contiguous_changes(changed):
+                    self._send_data(seg_start, seg_data)
+
+            with self._condition:
+                if self._stop_event.is_set():
+                    break
+                if self._transitions:
+                    step_deadline = now + min(self._refresh_interval, DEFAULT_TRANSITION_INTERVAL)
+                    deadline = min(next_full_refresh, step_deadline)
+                else:
+                    deadline = next_full_refresh
+                timeout = max(0.0, deadline - time.monotonic())
+                if timeout > 0:
+                    self._condition.wait(timeout=timeout)
+
+    def _transition_loop(self) -> None:
+        """Drive active transitions when periodic full-universe refresh is disabled."""
+        while not self._stop_event.is_set():
+            with self._condition:
+                while not self._transitions and not self._stop_event.is_set():
+                    self._condition.wait()
+                if self._stop_event.is_set():
+                    break
+                now = time.monotonic()
+                changed = self._advance_transitions_locked(now)
+                has_more = bool(self._transitions)
+            for seg_start, seg_data in _group_contiguous_changes(changed):
+                self._send_data(seg_start, seg_data)
+            if has_more:
+                elapsed = time.monotonic() - now
+                self._stop_event.wait(max(0.0, DEFAULT_TRANSITION_INTERVAL - elapsed))
 
     def _send_data(self, start_channel_0based: int, data: bytes) -> None:
-        if not self._connected and not self._try_reconnect():
-            return
-        assert self._device is not None
-        if self._chunk_size <= 0:
-            segments = [(start_channel_0based, data)]
-        else:
-            segments = [
-                (start_channel_0based + offset, data[offset : offset + self._chunk_size])
-                for offset in range(0, len(data), self._chunk_size)
-            ]
-        for index, chunk in segments:
-            if not self._write_chunk(index, chunk):
+        with self._usb_lock:
+            if not self._connected and not self._try_reconnect():
                 return
+            assert self._device is not None
+            if self._chunk_size <= 0:
+                segments = [(start_channel_0based, data)]
+            else:
+                segments = [
+                    (start_channel_0based + offset, data[offset : offset + self._chunk_size])
+                    for offset in range(0, len(data), self._chunk_size)
+                ]
+            for index, chunk in segments:
+                if not self._write_chunk(index, chunk):
+                    return
 
     def _write_chunk(self, index: int, chunk: bytes) -> bool:
         """Write one chunk, retrying up to _MAX_WRITE_ATTEMPTS times on a short write."""

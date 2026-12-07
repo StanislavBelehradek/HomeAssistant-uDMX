@@ -8,6 +8,7 @@ creates the entities automatically.
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any
 
@@ -23,6 +24,17 @@ _SLUG_RE = re.compile(r"[^a-z0-9]+")
 
 def _slugify(name: str) -> str:
     return _SLUG_RE.sub("_", name.lower()).strip("_")
+
+
+def _parse_transition(payload: dict[str, Any]) -> float:
+    """Return a positive finite transition duration in seconds, or 0.0."""
+    raw = payload.get("transition")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return 0.0
+    value = float(raw)
+    if not math.isfinite(value) or value <= 0.0:
+        return 0.0
+    return value
 
 
 class DmxLight:
@@ -87,9 +99,15 @@ class DmxLight:
     def off_values(self) -> list[int]:
         return [0] * self.channel_count
 
-    def turn_off(self) -> dict[str, Any]:
+    def _write_channels(self, values: list[int], transition: float = 0.0) -> None:
+        if transition > 0.0:
+            self._controller.set_channels(self.start_channel, values, transition=transition)
+        else:
+            self._controller.set_channels(self.start_channel, values)
+
+    def turn_off(self, transition: float = 0.0) -> dict[str, Any]:
         self.is_on = False
-        self._controller.set_channels(self.start_channel, self.off_values())
+        self._write_channels(self.off_values(), transition)
         return self.initial_state_payload()
 
 
@@ -105,12 +123,13 @@ class SingleChannelLight(DmxLight):
         return {"state": "ON" if self.is_on else "OFF", "brightness": self.brightness, "color_mode": "brightness"}
 
     def handle_command(self, payload: dict[str, Any]) -> dict[str, Any]:
+        transition = _parse_transition(payload)
         self.brightness = payload.get("brightness", self.brightness)
         if payload.get("state") == "OFF":
-            return self.turn_off()
+            return self.turn_off(transition)
 
         self.is_on = True
-        self._controller.set_channel(self.start_channel, self.brightness)
+        self._write_channels([self.brightness], transition)
         return {"state": "ON", "brightness": self.brightness, "color_mode": "brightness"}
 
 
@@ -146,10 +165,11 @@ class CctLight(DmxLight):
         }
 
     def handle_command(self, payload: dict[str, Any]) -> dict[str, Any]:
+        transition = _parse_transition(payload)
         self.brightness = payload.get("brightness", self.brightness)
         self.color_temp = payload.get("color_temp", self.color_temp)
         if payload.get("state") == "OFF":
-            return self.turn_off()
+            return self.turn_off(transition)
 
         self.is_on = True
 
@@ -159,7 +179,7 @@ class CctLight(DmxLight):
         cold_value = round(self.brightness * (1 - warm_ratio))
         warm_value = round(self.brightness * warm_ratio)
 
-        self._controller.set_channels(self.start_channel, [cold_value, warm_value])
+        self._write_channels([cold_value, warm_value], transition)
         return {
             "state": "ON",
             "brightness": self.brightness,
@@ -190,6 +210,7 @@ class RgbLight(DmxLight):
         }
 
     def handle_command(self, payload: dict[str, Any]) -> dict[str, Any]:
+        transition = _parse_transition(payload)
         self.brightness = payload.get("brightness", self.brightness)
         color = payload.get("color", {})
         self.rgb = (
@@ -198,12 +219,12 @@ class RgbLight(DmxLight):
             color.get("b", self.rgb[2]),
         )
         if payload.get("state") == "OFF":
-            return self.turn_off()
+            return self.turn_off(transition)
 
         self.is_on = True
         scale = self.brightness / 255
         values = [round(c * scale) for c in self.rgb]
-        self._controller.set_channels(self.start_channel, values)
+        self._write_channels(values, transition)
 
         r, g, b = self.rgb
         return {
@@ -243,6 +264,7 @@ class RgbCctLight(DmxLight):
         }
 
     def handle_command(self, payload: dict[str, Any]) -> dict[str, Any]:
+        transition = _parse_transition(payload)
         self.brightness = payload.get("brightness", self.brightness)
         color = payload.get("color", {})
         self.rgbww = (
@@ -253,12 +275,12 @@ class RgbCctLight(DmxLight):
             color.get("w", self.rgbww[4]),
         )
         if payload.get("state") == "OFF":
-            return self.turn_off()
+            return self.turn_off(transition)
 
         self.is_on = True
         scale = self.brightness / 255
         values = [round(c * scale) for c in self.rgbww]
-        self._controller.set_channels(self.start_channel, values)
+        self._write_channels(values, transition)
 
         r, g, b, c, w = self.rgbww
         return {

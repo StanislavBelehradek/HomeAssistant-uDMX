@@ -21,6 +21,7 @@ required - just the built-in MQTT integration).
   - **CCT** – tunable white, 2 channels (cold white, warm white).
   - **RGB** – 3 channels (red, green, blue).
   - **RGBCCT** – 5 channels (red, green, blue, cold white, warm white).
+- Smooth **transitions**: supports Home Assistant's `transition` parameter (duration in seconds to fade to the target state).
 - Configurable refresh behavior: periodic full-universe resend (`refresh_rate`)
   or send-only-on-change (`refresh_rate: 0`), and configurable USB transfer
   chunking (`chunk_size`, `0` = send the whole range in one transfer).
