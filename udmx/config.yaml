@@ -1,5 +1,5 @@
 name: "USB DMX512 (Lixada/uDMX)"
-version: "0.1.7"
+version: "0.1.8"
 slug: "udmx"
 description: "Control DMX512 lighting fixtures through a uDMX-compatible USB adapter (e.g. Lixada USB DMX512) via MQTT discovery."
 url: "https://github.com/StanislavBelehradek/HomeAssistant-uDMX"
@@ -15,8 +15,8 @@ services:
 options:
   vendor_id: "16C0"
   product_id: "05DC"
-  refresh_rate: 30
-  chunk_size: 8
+  refresh_rate: 0
+  chunk_size: 1
   fallback_channel_value: 10
   mqtt_host: ""
   mqtt_port: 1883
@@ -27,7 +27,7 @@ options:
 schema:
   vendor_id: "str"
   product_id: "str"
-  refresh_rate: "int(0,44)"
+  refresh_rate: "int(0,100)"
   chunk_size: "int(0,64)"
   fallback_channel_value: "int(0,255)"
   mqtt_host: "str?"
