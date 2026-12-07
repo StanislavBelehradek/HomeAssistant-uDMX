@@ -17,7 +17,7 @@ from .dmx_controller import UsbDmxController
 
 MIN_MIREDS = 153  # ~6500K (cold white)
 MAX_MIREDS = 370  # ~2700K (warm white)
-STARTUP_CHANNEL_VALUE = 50
+STARTUP_CHANNEL_VALUE = 10
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 
@@ -42,10 +42,17 @@ class DmxLight:
 
     mode: str
 
-    def __init__(self, controller: UsbDmxController, name: str, start_channel: int) -> None:
+    def __init__(
+        self,
+        controller: UsbDmxController,
+        name: str,
+        start_channel: int,
+        startup_channel_value: int = STARTUP_CHANNEL_VALUE,
+    ) -> None:
         self._controller = controller
         self.name = name
         self.start_channel = start_channel
+        self.startup_channel_value = max(0, min(255, startup_channel_value))
         self.object_id = f"{_slugify(name)}_{start_channel}"
         self.unique_id = f"usb_dmx_{self.object_id}"
         self.command_topic = f"usb_dmx/{self.object_id}/set"
@@ -94,7 +101,10 @@ class DmxLight:
         raise NotImplementedError
 
     def initialize(self) -> None:
-        self.handle_command({"state": "ON", "brightness": STARTUP_CHANNEL_VALUE})
+        if self.startup_channel_value == 0:
+            self.turn_off()
+            return
+        self.handle_command({"state": "ON", "brightness": self.startup_channel_value})
 
     def off_values(self) -> list[int]:
         return [0] * self.channel_count
@@ -138,14 +148,17 @@ class CctLight(DmxLight):
 
     mode = "cct"
 
-    def __init__(self, *args: Any) -> None:
-        super().__init__(*args)
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
         self.color_temp = MIN_MIREDS
 
     def initialize(self) -> None:
+        if self.startup_channel_value == 0:
+            self.turn_off()
+            return
         self.handle_command({
             "state": "ON",
-            "brightness": 2 * STARTUP_CHANNEL_VALUE,
+            "brightness": min(255, 2 * self.startup_channel_value),
             "color_temp": (MIN_MIREDS + MAX_MIREDS) // 2,
         })
 
@@ -193,8 +206,8 @@ class RgbLight(DmxLight):
 
     mode = "rgb"
 
-    def __init__(self, *args: Any) -> None:
-        super().__init__(*args)
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
         self.rgb = (255, 255, 255)
 
     def _extra_discovery_fields(self) -> dict[str, Any]:
@@ -240,14 +253,17 @@ class RgbCctLight(DmxLight):
 
     mode = "rgbcct"
 
-    def __init__(self, *args: Any) -> None:
-        super().__init__(*args)
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
         self.rgbww = (255, 255, 255, 0, 0)
 
     def initialize(self) -> None:
+        if self.startup_channel_value == 0:
+            self.turn_off()
+            return
         self.handle_command({
             "state": "ON",
-            "brightness": STARTUP_CHANNEL_VALUE,
+            "brightness": self.startup_channel_value,
             "color": {"r": 255, "g": 255, "b": 255, "c": 255, "w": 255},
         })
 
@@ -299,8 +315,14 @@ LIGHT_CLASSES: dict[str, type[DmxLight]] = {
 }
 
 
-def create_light(mode: str, controller: UsbDmxController, name: str, start_channel: int) -> DmxLight:
-    return LIGHT_CLASSES[mode](controller, name, start_channel)
+def create_light(
+    mode: str,
+    controller: UsbDmxController,
+    name: str,
+    start_channel: int,
+    startup_channel_value: int = STARTUP_CHANNEL_VALUE,
+) -> DmxLight:
+    return LIGHT_CLASSES[mode](controller, name, start_channel, startup_channel_value)
 
 
 def dumps(payload: dict[str, Any]) -> str:

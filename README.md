@@ -36,12 +36,12 @@ required - just the built-in MQTT integration).
 4. Start the add-on. The configured lights will appear in Home Assistant once
    MQTT discovery messages are published.
 
-On startup, each configured DMX channel is set to 50 of 255, before
-connecting to MQTT. Lights are then restored to their last retained MQTT
-states, including OFF, brightness, and color. The MQTT broker must retain its
-messages across restarts for restoration to work. A light without a retained
-state remains at the startup values; its Home Assistant state remains unknown
-until the first command. MQTT reconnects do not reset lights.
+On startup, each configured DMX channel is set to `startup_channel_value` of 255
+(default `10`), before connecting to MQTT. Lights are then restored to their last
+retained MQTT states, including OFF, brightness, and color. The MQTT broker must
+retain its messages across restarts for restoration to work. A light without a
+retained state remains at the startup values; its Home Assistant state remains
+unknown until the first command. MQTT reconnects do not reset lights.
 
 ## Configuration
 
@@ -50,6 +50,7 @@ until the first command. MQTT reconnects do not reset lights.
 | `vendor_id` / `product_id` | USB IDs of the adapter (hex). Defaults `16C0`/`05DC` match the common uDMX clone firmware. |
 | `refresh_rate` | Hz at which the full DMX universe is resent. `0` = send only on change. |
 | `chunk_size` | Max channels per USB control transfer. `0` = send the whole range in one transfer. |
+| `startup_channel_value` | Initial DMX channel value (0–255) applied on startup before MQTT restore (default `10`; `0` starts lights `OFF`). |
 | `mqtt_host` / `mqtt_port` / `mqtt_username` / `mqtt_password` | Fallback MQTT broker connection details, only used if the Supervisor-managed broker (see below) isn't available. |
 | `discovery_prefix` | MQTT discovery prefix configured in the Home Assistant MQTT integration (default `homeassistant`). |
 | `lights` | List of fixtures: `name`, `mode` (`single`, `cct`, `rgb`, `rgbcct`), `start_channel` (1-512). |

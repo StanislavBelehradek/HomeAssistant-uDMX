@@ -17,7 +17,7 @@ import paho.mqtt.client as mqtt
 
 from .const import OPTIONS_FILE
 from .dmx_controller import UsbDmxController, UsbDmxError
-from .mqtt_light import DmxLight, create_light, dumps
+from .mqtt_light import STARTUP_CHANNEL_VALUE, DmxLight, create_light, dumps
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 _LOGGER = logging.getLogger("usb_dmx")
@@ -43,6 +43,7 @@ def _mqtt_settings(options: dict) -> tuple[str, int, str | None, str | None]:
 
 
 def _build_lights(options: dict, controller: UsbDmxController) -> list[DmxLight]:
+    startup_channel_value = options.get("startup_channel_value", STARTUP_CHANNEL_VALUE)
     lights: list[DmxLight] = []
     for light_config in options.get("lights", []):
         light = create_light(
@@ -50,6 +51,7 @@ def _build_lights(options: dict, controller: UsbDmxController) -> list[DmxLight]
             controller,
             light_config["name"],
             light_config["start_channel"],
+            startup_channel_value=startup_channel_value,
         )
         lights.append(light)
     return lights

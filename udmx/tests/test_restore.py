@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from app import main
-from app.mqtt_light import create_light
+from app.mqtt_light import STARTUP_CHANNEL_VALUE, create_light
 
 
 class FakeController:
@@ -54,7 +54,7 @@ class FakeClient:
 
 
 class RestoreTests(unittest.TestCase):
-    def run_main(self, scenario, lights=None, on_connect_attempt=None):
+    def run_main(self, scenario, lights=None, on_connect_attempt=None, extra_options=None):
         controller = FakeController()
         client = FakeClient(scenario, lambda: on_connect_attempt(controller) if on_connect_attempt else None)
         options = {
@@ -64,6 +64,8 @@ class RestoreTests(unittest.TestCase):
                 {"name": "Lamp", "mode": "rgb", "start_channel": 1}
             ],
         }
+        if extra_options:
+            options.update(extra_options)
         with patch.object(main, "_load_options", return_value=options), \
              patch.object(main, "UsbDmxController", return_value=controller), \
              patch.object(main.mqtt, "Client", return_value=client), \
@@ -71,12 +73,13 @@ class RestoreTests(unittest.TestCase):
             main.main()
         return client, controller
 
-    def test_all_modes_start_at_50_before_connect(self):
+    def test_all_modes_start_at_default_before_connect(self):
         lights = [
             {"name": mode, "mode": mode, "start_channel": channel}
             for mode, channel in [("single", 1), ("cct", 2), ("rgb", 4), ("rgbcct", 7)]
         ]
-        expected = [(1, [50]), (2, [50, 50]), (4, [50] * 3), (7, [50] * 5)]
+        val = STARTUP_CHANNEL_VALUE
+        expected = [(1, [val]), (2, [val, val]), (4, [val] * 3), (7, [val] * 5)]
 
         def verify_before_connect(controller):
             self.assertEqual(controller.writes, expected)
@@ -84,7 +87,36 @@ class RestoreTests(unittest.TestCase):
         _, controller = self.run_main(lambda client: None, lights, verify_before_connect)
         self.assertEqual(controller.writes, expected)
 
+    def test_custom_startup_channel_value_from_config(self):
+        lights = [
+            {"name": mode, "mode": mode, "start_channel": channel}
+            for mode, channel in [("single", 1), ("cct", 2), ("rgb", 4), ("rgbcct", 7)]
+        ]
+        expected = [(1, [75]), (2, [75, 75]), (4, [75] * 3), (7, [75] * 5)]
+        _, controller = self.run_main(
+            lambda client: None, lights, extra_options={"startup_channel_value": 75}
+        )
+        self.assertEqual(controller.writes, expected)
+
+    def test_zero_startup_channel_value_starts_lights_off(self):
+        for mode, count in [("single", 1), ("cct", 2), ("rgb", 3), ("rgbcct", 5)]:
+            with self.subTest(mode=mode):
+                controller = FakeController()
+                light = create_light(mode, controller, "Test", 1, startup_channel_value=0)
+                light.initialize()
+                self.assertEqual(light.initial_state_payload()["state"], "OFF")
+                self.assertEqual(controller.writes, [(1, [0] * count)])
+
+    def test_high_startup_channel_value_clamps_cct_brightness(self):
+        controller = FakeController()
+        light = create_light("cct", controller, "CCT", 1, startup_channel_value=200)
+        light.initialize()
+        state = light.initial_state_payload()
+        self.assertEqual(state["state"], "ON")
+        self.assertEqual(state["brightness"], 255)
+
     def test_startup_state_matches_output_for_all_modes(self):
+        val = STARTUP_CHANNEL_VALUE
         for mode, count in [("single", 1), ("cct", 2), ("rgb", 3), ("rgbcct", 5)]:
             with self.subTest(mode=mode):
                 controller = FakeController()
@@ -92,7 +124,7 @@ class RestoreTests(unittest.TestCase):
                 light.initialize()
                 self.assertEqual(light.initial_state_payload()["state"], "ON")
                 light.handle_command(light.initial_state_payload())
-                self.assertEqual(controller.writes, [(1, [50] * count)] * 2)
+                self.assertEqual(controller.writes, [(1, [val] * count)] * 2)
 
     def test_retained_off_overrides_startup(self):
         def scenario(client):
@@ -100,7 +132,7 @@ class RestoreTests(unittest.TestCase):
             client.message("usb_dmx/lamp_1/state", {"state": "OFF"}, retain=True)
 
         client, controller = self.run_main(scenario)
-        self.assertEqual(controller.writes, [(1, [50, 50, 50]), (1, [0, 0, 0])])
+        self.assertEqual(controller.writes, [(1, [STARTUP_CHANNEL_VALUE] * 3), (1, [0, 0, 0])])
         states = [json.loads(p) for t, p, _ in client.publications if t == "usb_dmx/lamp_1/state"]
         self.assertEqual(states[-1]["state"], "OFF")
 
@@ -115,7 +147,7 @@ class RestoreTests(unittest.TestCase):
 
         client, controller = self.run_main(scenario)
         states = [json.loads(p) for t, p, _ in client.publications if t == "usb_dmx/lamp_1/state"]
-        self.assertEqual(controller.writes, [(1, [50, 50, 50]), (1, [128, 0, 0])])
+        self.assertEqual(controller.writes, [(1, [STARTUP_CHANNEL_VALUE] * 3), (1, [128, 0, 0])])
         self.assertEqual(len(states), 2)
         self.assertEqual(states[-1]["state"], "ON")
         self.assertEqual(states[-1]["brightness"], 128)
@@ -132,7 +164,7 @@ class RestoreTests(unittest.TestCase):
         states = [json.loads(p) for t, p, _ in client.publications if t == "usb_dmx/lamp_1/state"]
         self.assertEqual([state["state"] for state in states], ["ON", "ON"])
         self.assertEqual(states[-1]["brightness"], 42)
-        self.assertEqual(controller.writes, [(1, [50, 50, 50]), (1, [42, 42, 42])])
+        self.assertEqual(controller.writes, [(1, [STARTUP_CHANNEL_VALUE] * 3), (1, [42, 42, 42])])
 
     def test_invalid_retained_state_is_not_published_or_applied(self):
         def scenario(client):
@@ -142,7 +174,7 @@ class RestoreTests(unittest.TestCase):
         client, controller = self.run_main(scenario)
         self.assertNotIn("usb_dmx/lamp_1/state", [t for t, _, _ in client.publications])
         self.assertNotIn("usb_dmx/lamp_1/state", client.unsubscriptions)
-        self.assertEqual(controller.writes, [(1, [50, 50, 50])])
+        self.assertEqual(controller.writes, [(1, [STARTUP_CHANNEL_VALUE] * 3)])
 
     def test_all_modes_restore_and_keep_settings_when_off(self):
         cases = [
