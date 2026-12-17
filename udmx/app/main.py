@@ -94,6 +94,15 @@ def main() -> None:
     lights_by_state_topic = {light.state_topic: light for light in lights}
     pending_restore = set(lights_by_state_topic)
     discovery_prefix = options.get("discovery_prefix", "homeassistant")
+    discovery_wildcard = f"{discovery_prefix}/+/usb_dmx/+/config"
+    sync_topic = "usb_dmx/_discovery_sync"
+    active_discovery = [
+        light.discovery_payload(discovery_prefix, AVAILABILITY_TOPIC) for light in lights
+    ]
+    active_discovery_topics = {topic for topic, _ in active_discovery}
+    stale_discovery_topics: set[str] = set()
+    discovery_published = False
+    discovery_timer: threading.Timer | None = None
     state_lock = threading.Lock()
     connected = False
 
@@ -126,17 +135,31 @@ def main() -> None:
     fallback_timer = threading.Timer(FALLBACK_DELAY_SECONDS, apply_fallback)
     fallback_timer.daemon = True
 
-    def on_connect(client: mqtt.Client, _userdata, _flags, _rc) -> None:
-        nonlocal connected
-        if _rc != 0:
-            _LOGGER.error("MQTT connection failed with code %s", _rc)
-            return
+    def _is_discovery_topic(topic: str) -> bool:
+        return (
+            topic.startswith(f"{discovery_prefix}/")
+            and "/usb_dmx/" in topic
+            and topic.endswith("/config")
+        )
+
+    def finish_discovery() -> None:
+        nonlocal discovery_published, discovery_timer
         with state_lock:
-            connected = True
+            if discovery_published or not connected:
+                return
+            discovery_published = True
+            if discovery_timer is not None:
+                discovery_timer.cancel()
+                discovery_timer = None
+            client.unsubscribe(discovery_wildcard)
+            client.unsubscribe(sync_topic)
+            for stale_topic in sorted(stale_discovery_topics):
+                _LOGGER.info("Removing stale MQTT discovery topic: %s", stale_topic)
+                client.publish(stale_topic, "", retain=True)
+            stale_discovery_topics.clear()
             _LOGGER.info("Connected to MQTT broker, publishing %d light(s)", len(lights))
             client.publish(AVAILABILITY_TOPIC, "online", retain=True)
-            for light in lights:
-                topic, payload = light.discovery_payload(discovery_prefix, AVAILABILITY_TOPIC)
+            for light, (topic, payload) in zip(lights, active_discovery):
                 client.publish(topic, dumps(payload), retain=True)
                 if light.state_topic in pending_restore:
                     client.subscribe(light.state_topic)
@@ -144,7 +167,39 @@ def main() -> None:
                     client.publish(light.state_topic, dumps(light.initial_state_payload()), retain=True)
                 client.subscribe(light.command_topic)
 
+    def on_connect(client: mqtt.Client, _userdata, _flags, _rc) -> None:
+        nonlocal connected, discovery_published, discovery_timer
+        if _rc != 0:
+            _LOGGER.error("MQTT connection failed with code %s", _rc)
+            return
+        with state_lock:
+            connected = True
+            discovery_published = False
+            stale_discovery_topics.clear()
+            if discovery_timer is not None:
+                discovery_timer.cancel()
+            discovery_timer = threading.Timer(1.0, finish_discovery)
+            discovery_timer.daemon = True
+            discovery_timer.start()
+        client.subscribe(discovery_wildcard)
+        client.subscribe(sync_topic)
+        client.publish(sync_topic, "1", retain=False)
+
     def on_message(client: mqtt.Client, _userdata, message: mqtt.MQTTMessage) -> None:
+        if message.topic == sync_topic:
+            finish_discovery()
+            return
+        if _is_discovery_topic(message.topic):
+            with state_lock:
+                if (
+                    not discovery_published
+                    and message.retain
+                    and message.payload
+                    and message.topic not in active_discovery_topics
+                ):
+                    stale_discovery_topics.add(message.topic)
+            return
+
         try:
             payload = json.loads(message.payload.decode("utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError):
@@ -178,6 +233,8 @@ def main() -> None:
     def handle_shutdown(_signum: int, _frame: FrameType | None) -> None:
         _LOGGER.info("Shutting down")
         fallback_timer.cancel()
+        if discovery_timer is not None:
+            discovery_timer.cancel()
         client.publish(AVAILABILITY_TOPIC, "offline", retain=True)
         client.disconnect()
         controller.close()
@@ -193,6 +250,8 @@ def main() -> None:
         client.loop_forever()
     finally:
         fallback_timer.cancel()
+        if discovery_timer is not None:
+            discovery_timer.cancel()
 
 
 if __name__ == "__main__":

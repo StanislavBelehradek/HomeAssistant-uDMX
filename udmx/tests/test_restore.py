@@ -39,6 +39,8 @@ class FakeClient:
 
     def publish(self, topic, payload, retain=False):
         self.publications.append((topic, payload, retain))
+        if topic == "usb_dmx/_discovery_sync":
+            self.on_message(self, None, SimpleNamespace(topic=topic, payload=payload.encode(), retain=retain))
 
     def subscribe(self, topic):
         self.subscriptions.append(topic)
@@ -230,6 +232,26 @@ class RestoreTests(unittest.TestCase):
         self.assertNotIn("usb_dmx/lamp_1/state", [t for t, _, _ in client.publications])
         self.assertNotIn("usb_dmx/lamp_1/state", client.unsubscriptions)
         self.assertEqual(controller.writes, [])
+
+    def test_stale_discovery_topics_are_cleared_before_publishing_new_configs(self):
+        def scenario(client):
+            def on_subscribe(topic):
+                client.subscriptions.append(topic)
+                if topic == "homeassistant/+/usb_dmx/+/config":
+                    client.message("homeassistant/light/usb_dmx/lamp_99/config", {"name": "Lamp"}, retain=True)
+                    client.message("homeassistant/light/usb_dmx/lamp_1/config", {"name": "Lamp"}, retain=True)
+
+            client.subscribe = on_subscribe
+            client.on_connect(client, None, None, 0)
+
+        client, _ = self.run_main(scenario)
+        clear_idx = client.publications.index(("homeassistant/light/usb_dmx/lamp_99/config", "", True))
+        pub_idx = next(
+            i for i, (t, p, r) in enumerate(client.publications)
+            if t == "homeassistant/light/usb_dmx/lamp_1/config" and p != "" and r
+        )
+        self.assertLess(clear_idx, pub_idx)
+        self.assertNotIn(("homeassistant/light/usb_dmx/lamp_1/config", "", True), client.publications)
 
     def test_all_modes_restore_and_keep_settings_when_off(self):
         cases = [
